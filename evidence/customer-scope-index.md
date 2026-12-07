@@ -21,10 +21,10 @@
 
 | 항목 | ① 재현 테스트 (기준) | ② 독립 컨테이너 (교차 확인) |
 | --- | --- | --- |
-| 실행 | `CustomerScopeExplainIT` (Testcontainers) | `docker exec` 로 SQL 직접 |
+| 실행 | `CustomerScopeExplainIT` (Testcontainers) | `evidence/customer-scope-index-crosscheck.sql` 을 `docker exec` 로 실행 (2026-12-08 부터. 그 전에는 SQL 을 손으로 쳤고 절차가 남지 않았다) |
 | 엔진 | `mysql:8.0` | MySQL 8.0.45 (`mysql:8.0`) |
 | DB | 테스트가 띄운 일회용 | `triage_perf` — **`triage_db` 를 오염시키지 않으려고 따로 만들었다** |
-| 스키마 | Flyway V1~V4 적용 | `V2` 의 `inquiries` DDL 을 손으로 |
+| 스키마 | Flyway V1~V4 적용 | `V2` 의 `inquiries` DDL (스크립트 안에 그대로 있음) |
 | 행 수 | 100,000 | 100,000 |
 | 고객 분포 | 5,000명. `customer_id=1` 에 **2,000건**, 나머지는 20건 안팎 | 같음 |
 | 통계 | 시드 후 · 인덱스 추가 후 `ANALYZE TABLE` | 같음 |
@@ -112,14 +112,39 @@ ALTER TABLE inquiries ADD KEY idx_inquiries_customer_received (customer_id, rece
 두 번째가 특히 중요하다. `status` 를 주면 기존 인덱스 2개도 후보에 오르는데, 옵티마이저가
 **`customer_id` 쪽을 골랐다** — 고객 한 명이 상태 하나보다 훨씬 좁기 때문이다.
 
+> ⚠️ **보완 (2026-12-08)**: 처음 판에는 위 두 번째 줄의 근거가 재현 테스트에 없었다. 테스트는 필터가
+> 전부 `null` 인 모양만 쟀고, `status` 를 준 결과는 다시 만들 수 있는 형태로 남지 않았다(CodeRabbit 지적).
+> 그래서 `CustomerScopeExplainIT` 에 F-after(`status='RECEIVED'` 지정)를, 교차 확인 스크립트에도 같은
+> 쿼리를 넣고 다시 쟀다. **결론은 그대로다.**
+>
+> | | 후보 (`possible_keys`) | 고른 인덱스 | 실제 읽은 행 → 반환 | ① 3회 중앙값 | ② 3회 중앙값 |
+> | --- | --- | --- | --- | --- | --- |
+> | `status` 만 지정 (옵티마이저 선택) | status 선행 2개 + 고객 인덱스 | `idx_inquiries_customer_received` | **19 → 6** | 0.0287ms | 0.0579ms |
+> | 비교용: `status` 인덱스를 강제 (`FORCE INDEX`) | — | `idx_inquiries_status_received` | **33,334 → 6** | 39ms | 26.1ms |
+>
+> 같은 6건을 얻는 데 읽는 행이 약 1,750배 차이 난다. 시드는 상태를 1/3 씩 나눴으므로 상태 하나가
+> 33,334행이고, 고객 한 명은 19행이다. 옵티마이저가 이 차이를 보고 고객 인덱스를 골랐다.
+>
+> 이 판단은 **상태별 건수가 고객별 건수보다 훨씬 많을 때** 성립한다. 운영에서 특정 상태가 아주
+> 드물어지면(예: `RECEIVED` 가 몇 건 안 남는 경우) 옵티마이저가 다른 답을 낼 수 있다. 그 분포는
+> 이 시드로 재지 않았다.
+
 ## 쓰기 비용 — D-018 이 요구한 나머지 절반, 그런데 **분해되지 않았다**
 
 같은 10,000건을 넣고 잰 시간이다.
 
 | 환경 | 인덱스 3개 | 인덱스 4개 | 판정 |
 | --- | --- | --- | --- |
-| ② 독립 컨테이너 (3회) | 64.8ms<br><sub>57.9 / 64.8 / 76.2</sub> | 106.6ms<br><sub>104.2 / 106.6 / 118.9</sub> | 구간이 안 겹침 |
+| ② 독립 컨테이너 (3회) ⚠️ 재현 안 됨 | 64.8ms<br><sub>57.9 / 64.8 / 76.2</sub> | 106.6ms<br><sub>104.2 / 106.6 / 118.9</sub> | 구간이 안 겹침 |
 | ① 재현 테스트 (9회) | 145ms<br><sub>60 ~ 178</sub> | 105ms<br><sub>72 ~ 233</sub> | **구간이 겹치고 대소가 뒤집힘** |
+| ② 재현 스크립트 (3회, 2026-12-08) | 60.4ms<br><sub>60.4 / 56.4 / 107.0</sub> | 62.9ms<br><sub>62.9 / 61.8 / 125.0</sub> | **구간이 겹침** |
+| ① 재현 테스트 (9회, 2026-12-08) | 107ms<br><sub>60 ~ 152</sub> | 161ms<br><sub>70 ~ 188</sub> | **구간이 겹침** |
+
+> ⚠️ **정정 (2026-12-08)**: 맨 윗줄(② 64.8 → 106.6ms, 구간이 안 겹침)은 SQL 을 손으로 쳐서 잰 값이고
+> 절차가 남지 않았다. 같은 조건을 `evidence/customer-scope-index-crosscheck.sql` 로 만들어 다시 재니
+> **②에서도 구간이 겹쳤다.** 왜 처음에 안 겹쳤는지는 절차가 없어 확인할 수 없다. 처음 값은 지우지 않고
+> 남긴다. 이제 **두 환경 모두에서 배수가 안 나온다** — 아래 판단(배수를 주장하지 않는다)은 그대로이고,
+> 근거는 오히려 한 겹 늘었다.
 
 **①에서는 인덱스가 더 많은 쪽이 오히려 빠르게 나왔다.** 인덱스를 늘렸는데 쓰기가 빨라질 리
 없으므로 이건 잡음이다. 재려는 차이가 **InnoDB 의 비동기 플러시가 만드는 편차와 같은
@@ -130,7 +155,7 @@ ALTER TABLE inquiries ADD KEY idx_inquiries_customer_received (customer_id, rece
 | 말할 수 있는 것 | 말할 수 없는 것 |
 | --- | --- |
 | **느는 방향인 것은 확실하다** — 인덱스가 하나 늘면 INSERT 마다 B-tree 를 하나 더 갱신한다 | **몇 배 느는지** — 두 환경이 다른 답을 준다 |
-| ②에서는 64.8 → 106.6ms 로 구간이 겹치지 않았다 | ②의 1.6배를 일반화할 수 있는지 |
+| 처음 ②에서는 64.8 → 106.6ms 로 구간이 겹치지 않았다 (재현 스크립트로는 다시 안 나옴) | ②의 1.6배를 일반화할 수 있는지 |
 
 **그럼에도 도입한다.** 읽기 쪽은 **읽는 행이 100,000 → 19 로** 바뀌는 구조적 변화이고, 이건
 어느 환경에서 재도 같다. 쓰기 쪽은 최악으로 잡아 ②의 1.6배라 해도 접수 1건당 0.0065 →
@@ -177,8 +202,12 @@ EXPLAIN_MEASURE=true ./gradlew test --tests '*CustomerScopeExplainIT'
 # ⚠️ Docker Desktop 이 D-026 조건(4.44.2 이하)을 만족해야 Testcontainers 가 뜬다.
 #    최신 버전에서는 코드와 무관하게 "Could not find a valid Docker environment" 로 실패한다.
 
-# ② 교차 확인 — 컨테이너에 직접
-docker exec -i dingco-1-team-01-mysql-1 mysql -uroot -p<PW> triage_perf <<'SQL'
-EXPLAIN ANALYZE SELECT * FROM inquiries WHERE customer_id=2003 ORDER BY received_at DESC LIMIT 20;
-SQL
+# ② 교차 확인 — 로컬 compose 컨테이너에서 시드부터 측정까지 한 번에
+#    측정 전용 DB triage_perf 를 지우고 새로 만든다 (triage_db 는 안 건드림). 2초 안팎.
+#    비밀번호는 컨테이너 환경변수에서 읽으므로 명령에 적지 않는다.
+docker exec -i dingco-1-team-01-mysql-1 \
+  sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -t' < evidence/customer-scope-index-crosscheck.sql
 ```
+
+> 처음 판의 ② 명령(`mysql -uroot -p<PW> ...`)은 셸이 `<PW>` 를 입력 연결로 읽어 그대로는 실행되지
+> 않았고, 시드·스키마·쓰기 측정 절차도 없었다(딩코 리뷰봇·CodeRabbit 지적). 위 스크립트가 그 전부를 담는다.

@@ -70,9 +70,10 @@ class CustomerScopeExplainIT {
      * 대소가 뒤집히기까지 했다.
      *
      * <p>그래서 이 측정으로는 <b>배수를 주장하지 않는다.</b> 인덱스가 하나 늘면 INSERT 마다
-     * B-tree 를 하나 더 갱신하므로 쓰기 비용이 <b>느는 방향인 것은 원리상 확실</b>하고,
-     * 별도 컨테이너에서 잰 값(64.8ms → 106.6ms)은 구간이 안 겹쳤다 —
-     * 자세한 것은 {@code evidence/customer-scope-index.md} 「쓰기 비용」 절.
+     * B-tree 를 하나 더 갱신하므로 쓰기 비용이 <b>느는 방향인 것은 원리상 확실</b>하다.
+     * 처음에는 별도 컨테이너에서 잰 값(64.8ms → 106.6ms)이 구간이 안 겹쳤다고 적었지만, 그 절차를
+     * {@code evidence/customer-scope-index-crosscheck.sql} 로 재현해 다시 재니 그쪽도 구간이 겹쳤다
+     * (2026-12-08) — 자세한 것은 {@code evidence/customer-scope-index.md} 「쓰기 비용」 절.
      *
      * <p><b>이 값을 지우지 않는 이유</b>: 안 나온 측정을 지우면 다음 사람이 같은 시도를 반복한다.
      * 「재봤고 분해되지 않았다」가 기록으로 남아야 한다.
@@ -151,6 +152,17 @@ class CustomerScopeExplainIT {
                    AND (NULL IS NULL OR received_at >= NULL)
                    AND (NULL IS NULL OR received_at <= NULL)
                  ORDER BY received_at DESC LIMIT 20""".formatted(NORMAL_CUSTOMER);
+        // 같은 모양에 status 만 값을 넣은 것. status 를 주면 기존 (status, …) 인덱스도 후보에 오른다.
+        // 옵티마이저가 어느 쪽을 고르는지가 D-071 의 결론인데, 처음 판에는 이 케이스가 테스트에 없어
+        // 결론을 재현할 수 없었다 (CodeRabbit 지적, TRI-99).
+        String statusShape = """
+                SELECT * FROM inquiries
+                 WHERE customer_id=%d
+                   AND ('RECEIVED' IS NULL OR status = 'RECEIVED')
+                   AND (NULL IS NULL OR current_category = NULL)
+                   AND (NULL IS NULL OR received_at >= NULL)
+                   AND (NULL IS NULL OR received_at <= NULL)
+                 ORDER BY received_at DESC LIMIT 20""".formatted(NORMAL_CUSTOMER);
 
         // ── 개선 전 — V4 인덱스를 떼고 뜬다 ──
         dropCustomerIndex();
@@ -193,6 +205,13 @@ class CustomerScopeExplainIT {
         assertThat(str(afterReal.get("key")))
                 .as("리터럴이 아니라 실제로 나가는 쿼리 모양에서도 타야 한다").isEqualTo(INDEX);
 
+        // 검사는 보고서를 쓴 뒤에 한다 — 예상과 달라도 실측이 파일로 남아야 결론을 고칠 수 있다.
+        Map<String, Object> afterStatus = explain(report, "F-after · 실제 JPQL 모양 (status 만 지정)", statusShape);
+        analyze(report, "F-after ANALYZE · status 만 지정", statusShape);
+        // 비교용 — 옵티마이저가 status 쪽을 골랐다면 얼마나 읽었을지. 이 선택이 왜 중요한지 보여준다.
+        analyze(report, "G-after ANALYZE · 비교용: status 인덱스를 강제했다면",
+                statusShape.replace("FROM inquiries", "FROM inquiries FORCE INDEX (idx_inquiries_status_received)"));
+
         analyze(report, "A-after ANALYZE · 일반 고객 1페이지", normalPage);
         analyze(report, "B-after ANALYZE · 다건 고객 1페이지", heavyPage);
         analyze(report, "C-after ANALYZE · 페이징 COUNT", countQuery);
@@ -201,6 +220,13 @@ class CustomerScopeExplainIT {
         appendWriteCost(report, "인덱스 4개");
 
         writeReport(report.toString());
+
+        assertThat(str(afterStatus.get("possible_keys")))
+                .as("status 를 주면 기존 status 선행 인덱스도 후보에 올라야 한다 — 안 오르면 고를 게 없어 이 검사가 무의미하다")
+                .contains("idx_inquiries_status");
+        assertThat(str(afterStatus.get("key")))
+                .as("후보가 여럿이어도 고객 범위가 훨씬 좁으므로 고객 인덱스를 골라야 한다")
+                .isEqualTo(INDEX);
     }
 
     private static String page(long customerId, int offset) {
