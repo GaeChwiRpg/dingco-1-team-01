@@ -61,7 +61,11 @@ class RetryingAiClassifierTest {
     private static final Long INQUIRY_ID = 4471L;
     private static final String MASKED = "주문번호 [주문번호] 배송이 안 와요";
 
-    @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
+    // @TestConfiguration 이면 안 된다. classes 에 @TestConfiguration 만 있으면 Spring Boot 가 그것을
+    // 「보조 설정」으로 보고 @SpringBootConfiguration(TriageApplication)을 찾아 앱 전체를 띄운다.
+    // 그러면 DataSource 자동 설정이 실제 MySQL(localhost:${DB_PORT})에 접속해서, DB 가 없는 환경에서는
+    // 재시도와 무관한 이유로 10건이 다 실패한다. @Configuration 이면 이 클래스만 설정이 된다.
+    @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
     @org.springframework.context.annotation.Import(RetryingAiClassifier.class)
     @org.springframework.retry.annotation.EnableRetry
     @org.springframework.boot.context.properties.EnableConfigurationProperties(ClassifyRetryProperties.class)
